@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
-import { agents, agentWakeupRequests, companies, companyMemberships, createDb, environmentLeases, executionWorkspaces,
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, executionWorkspaces,
   heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { drainHeartbeatRunsToQuiescence } from "../__tests__/helpers/drain-heartbeat-runs.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -221,6 +222,92 @@ describe("Retry of a legacy preparation that automatic recovery stopped", () => 
       expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
       expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
         eq(heartbeatRuns.status, "queued")))).toHaveLength(0);
+    });
+
+  /** A run that failed before its adapter started, held after the automatic retries. */
+  async function seedUnstarted(adapterType: string, adapterConfig: Record<string, unknown> = {}) {
+    const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), now = Date.now();
+    await db.insert(companies).values({ id: companyId, name: "Unstarted run", issuePrefix: `U${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: "board", name: "Board", email: "board@example.com", emailVerified: true,
+      createdAt: new Date(now), updatedAt: new Date(now) }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", status: "active", membershipRole: "admin" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType, adapterConfig, status: "idle",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Continue a failed start", status: "blocked", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, status: "failed", runtimeMode: "legacy",
+      errorCode: "setup_failed", error: "Setup failed", executionStage: "preparing", createdAt: new Date(now - 10_000),
+      startedAt: new Date(now - 9_000), finishedAt: new Date(now - 5_000), contextSnapshot: { issueId },
+      runnerProfileJson: { adapterDispatch: { adapterType } },
+      resultJson: { stopReason: "adapter_failed", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    const [existing] = await db.select().from(environments).where(eq(environments.driver, "local"));
+    const environment = existing ?? (await db.insert(environments).values({ name: "Local", driver: "local" }).returning())[0]!;
+    await db.insert(environmentLeases).values({ companyId, environmentId: environment.id, issueId, heartbeatRunId: runId,
+      provider: "local", status: "failed", releasedAt: new Date(now - 5_000), cleanupStatus: "success" });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${runId}`,
+      status: "resolved", outcome: "blocked", nextAction: "Press Retry.",
+      evidence: { runId, automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", actionOutcome: "unknown" } } });
+    return { companyId, issueId, agentId, runId };
+  }
+
+  async function retryUnstarted(f: Awaited<ReturnType<typeof seedUnstarted>>) {
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board",
+      observedRunId: f.runId, idempotencyKey: randomUUID(), actorSource: "local_implicit" });
+    await heartbeatService(db).resumeTaskRetry(f.companyId, receipt.requestId!);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.requestId!));
+    return wake!;
+  }
+  const occupyAgent = (f: { companyId: string; agentId: string }) =>
+    db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+
+  it.each(["process", "http", "openclaw_gateway", "external_plugin", "claude_local", "paperclip_runner"])(
+    "starts the person's Retry of a run that failed before it started: %s", async adapterType => {
+      const f = await seedUnstarted(adapterType);
+      await occupyAgent(f);
+      const wake = await retryUnstarted(f);
+      expect(wake.payload?.executionWait).toBeUndefined();
+      expect(wake).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+      expect(successor).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: f.runId } });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    });
+
+  it("runs the agent's work after Retry, past an invocation record whose process never spawned", async () => {
+    const f = await seedUnstarted("process", { command: process.execPath, args: ["-e", "console.log('continued')"] });
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: f.runId, seq: 1,
+      eventType: "adapter.invoke", stream: "system", payload: { adapterType: "process" } });
+    const wake = await retryUnstarted(f);
+    expect(wake).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+    await vi.waitFor(async () => {
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+      expect(successor).toMatchObject({ status: "succeeded", stdoutExcerpt: expect.stringContaining("continued") });
+    }, { timeout: 20_000, interval: 100 });
+    await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
+  }, 30_000);
+
+  it.each(["no_certificate", "process_identity", "tool_event", "open_lease", "second_started_run"] as const)(
+    "names why Retry cannot repeat a process run that may have started: %s", async gate => {
+      const f = await seedUnstarted("process");
+      await occupyAgent(f);
+      const source = eq(heartbeatRuns.id, f.runId);
+      if (gate === "no_certificate") await db.update(heartbeatRuns).set({ resultJson: { stopReason: "adapter_failed" } }).where(source);
+      if (gate === "process_identity") await db.update(heartbeatRuns).set({ processPid: 2_147_483_000 }).where(source);
+      if (gate === "tool_event") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId,
+        runId: f.runId, seq: 1, eventType: "tool.execution.started", stream: "system" });
+      if (gate === "open_lease") await db.update(environmentLeases).set({ status: "pending_cleanup" })
+        .where(eq(environmentLeases.heartbeatRunId, f.runId));
+      if (gate === "second_started_run") {
+        const earlierId = randomUUID(), at = new Date(Date.now() - 60_000);
+        await db.insert(heartbeatRuns).values({ id: earlierId, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+          status: "failed", runtimeMode: "legacy", errorCode: "adapter_failed", createdAt: at, startedAt: at, finishedAt: at,
+          contextSnapshot: { issueId: f.issueId }, runnerProfileJson: { adapterDispatch: { adapterType: "process" } } });
+        await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+          cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${earlierId}`,
+          status: "resolved", outcome: "blocked", nextAction: "Press Retry.",
+          evidence: { runId: earlierId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } });
+      }
+      expect(await retryUnstarted(f)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+        payload: { executionWait: { reason: "previous_execution_unverified" } } });
     });
 
   // The Retry answer must never say "accepted" for a request that admission

@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { canContinueCancelledRun, readRunCancellation, userStopBoundaryAt } from "./run-cancellation.js";
 import { readQueuedInteractionResponse } from "./queued-interaction-response.js";
-import { isCancelledNativeStartup, isFailedNativePreparation, isFailedNativePreparationRetryAncestor } from "./cancelled-native-startup.js";
+import { isCancelledNativeStartup, isFailedNativePreparation, isFailedNativePreparationRetryAncestor, isUnstartedLegacyExecution } from "./cancelled-native-startup.js";
 import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeGatedRunNeverLaunched, nativeRunNeverLaunched, recordedLocalExecutionStopped, recordUnidentifiedLocalRunnerStop } from "./native-local-process-stop.js";
 import { completeTerminatedLocalNativeSessionCleanup, completeTerminatedRemoteNativeSessionCleanup, nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteLeaseCleanupScope } from "./remote-execution-termination.js";
@@ -253,7 +253,11 @@ export async function admitExplicitNativeContinuation(input: {
   ));
   if (!retry && !taskRetry && !response && !comment?.body.trim()) return null;
   const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
-  if (!agent || (!isConversationAdapter(agent.adapterType) && agent.adapterType !== "paperclip_runner")) return null;
+  if (!agent) return null;
+  // Continuing a process, webhook or gateway run could repeat its action. A
+  // person's Retry may start one again only when every held run provably never started.
+  const requiresUnstartedSource = !isConversationAdapter(agent.adapterType) && agent.adapterType !== "paperclip_runner";
+  if (requiresUnstartedSource && !taskRetry) return null;
   const agentIsNative = agent.adapterType === "paperclip_runner";
   const interruptIntent = interruptQueue?.payload?.queuedCommentInterrupt as Record<string, unknown> | undefined;
   const interruptRequestedAt = typeof interruptIntent?.requestedAt === "string" ? new Date(interruptIntent.requestedAt) : null;
@@ -333,6 +337,7 @@ export async function admitExplicitNativeContinuation(input: {
       || adapterExecutionControls.has(source.id) ||
       !(await isFailedNativePreparation(db, source, coordinator)
         || source.errorCode === "adapter_failed" && await isFailedNativePreparationRetryAncestor(db, source, coordinator)
+        || blocker && await isUnstartedLegacyExecution(db, source, coordinator)
         || await isPreDispatchExecutionWaitVerified(db, source))) return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
     sourceChecks.push({ cause: "legacy_execution_requires_reconciliation", evidence: { runId: source.id } });
   }
@@ -382,11 +387,14 @@ export async function admitExplicitNativeContinuation(input: {
     }
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator)
       || taskRetry?.sourceRunId === run.id && run.errorCode === "adapter_failed"
-        && await isFailedNativePreparationRetryAncestor(db, run, coordinator);
+        && await isFailedNativePreparationRetryAncestor(db, run, coordinator)
+      || Boolean(taskRetry) && await isUnstartedLegacyExecution(db, run, coordinator);
     const unusedAdmission = run.status === "cancelled" && !run.startedAt &&
       run.errorCode === "execution_reconciliation_required" &&
       !run.processPid && !run.processGroupId && !run.nativeSessionId &&
       (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run));
+    if (requiresUnstartedSource && !failedPreparation && !unusedAdmission)
+      return blocked("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
     const sourceRunId = run.id;
     const strategyRequestId = input.taskRetryRequestId ?? input.queuedCommentRequestId ?? savedChatRequestId;
     const strategyEvidence = strategyRequestId && !Object.hasOwn(action.evidence, "systemRecovery")
