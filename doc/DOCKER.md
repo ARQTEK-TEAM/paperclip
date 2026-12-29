@@ -78,6 +78,19 @@ Downstream deployment tooling must verify [source proof](cloud-build-readiness.m
 the standard image attestation, the exact-source migrator, and its own composed
 image before rollout. Resolve immutable digests instead of deploying mutable tags.
 
+## Images of a fork
+
+`.github/workflows/fork-image.yml` publishes a fork's `master` to the fork's own
+registry, for hosts that can only pull an image. It does not run in the upstream
+repository. It builds the `production` target for Linux AMD64, starts the pushed
+image, and moves `ghcr.io/<owner>/<repo>:latest` only when `/api/health`
+answers. Each build also keeps a fixed `build-<SHORT_SHA>` tag. The image omits
+the macOS SSH runtime.
+
+GitHub turns off Actions in a new fork. Turn them on in the fork's **Actions**
+tab. If the first published package is private, change its visibility to public
+or log in on the host before you pull.
+
 ## Runner image
 
 The `runner-artifacts` target builds the Runner alone: the daemon, the Runner
