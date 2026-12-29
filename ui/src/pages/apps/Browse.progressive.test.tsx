@@ -974,4 +974,38 @@ describe("Browse progressive render and aggregator poll stability", () => {
 
     expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
   });
+
+  it("starts a new connection under the same app when a custom MCP server adds an account", async () => {
+    vi.mocked(toolsApi.listApplications).mockResolvedValue({
+      applications: [{
+        id: "app-godot",
+        companyId: "company-1",
+        applicationKey: "app-gallery:link:1234",
+        name: "Godot MCP",
+        type: "mcp_http",
+        status: "active",
+        metadata: { source: "link" },
+      }],
+    } as never);
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [{
+        ...activeSlackConnection(),
+        id: "conn-godot-1",
+        applicationId: "app-godot",
+        name: "Godot MCP",
+        config: { url: "https://godot-one.example/mcp" },
+      }],
+    } as never);
+
+    await renderBrowse("/APP/apps/plugin/application:app-godot");
+    const addAccount = await vi.waitFor(() => {
+      const button = host.querySelector<HTMLButtonElement>('button[aria-label="Add account Godot MCP"]');
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    await act(async () => addAccount.click());
+
+    expect(window.location.pathname).toMatch(/\/apps\/byo$/);
+    expect(new URLSearchParams(window.location.search).get("applicationId")).toBe("app-godot");
+  });
 });

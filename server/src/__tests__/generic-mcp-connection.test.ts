@@ -1302,6 +1302,35 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     ]));
   });
 
+  it("adds a second server to an existing custom app without changing the first connection", async () => {
+    installMcpOAuthFixture({ auth: "public" });
+    const company = await createCompany(db);
+    const app = createRouteApp(db, {
+      deploymentMode: "local_trusted",
+      deploymentExposure: "private",
+    });
+    const connect = (body: Record<string, unknown>) => request(app)
+      .post(`/api/companies/${company.id}/tools/apps/connect`)
+      .send({ name: "Godot MCP", ...body })
+      .expect(201);
+    const connections = () => db.select().from(toolConnections).where(eq(toolConnections.companyId, company.id));
+
+    const first = await connect({ link: MCP_URL });
+    const [savedFirst] = await connections();
+    const secondUrl = `${MCP_ORIGIN}/second/mcp`;
+    vi.restoreAllMocks();
+    installMcpOAuthFixture({ auth: "public", mcpUrl: secondUrl });
+    const second = await connect({ link: secondUrl, applicationId: first.body.application.id });
+
+    expect(second.body.application.id).toBe(first.body.application.id);
+    expect(second.body.connectionId).not.toBe(first.body.connectionId);
+    expect(second.body.connection.name).toBe("Godot MCP (2)");
+    const rows = await connections();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.id === first.body.connectionId)).toEqual(savedFirst);
+    expect(rows.find((row) => row.id === second.body.connectionId)?.config.url).toBe(secondUrl);
+  });
+
   it("emits deployment guidance without exposing server env-var names", async () => {
     vi.stubEnv("PAPERCLIP_PUBLIC_URL", "");
     vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", "");

@@ -1774,7 +1774,10 @@ function StandardConnectionSetupFlow({
               }
             : {}),
           name: connectionName,
-          applicationId: prefill.applicationId,
+          // A Zapier URL pasted while adding to a custom app starts its own app.
+          applicationId: !zapierSource && linkMatchedEntry?.slug === "zapier" && !genericResumeId && !reconnectConnectionId
+            ? undefined
+            : prefill.applicationId,
           ...(effectiveGrantKind !== "organization" ? { grantKind: effectiveGrantKind } : {}),
           ...(effectiveGrantKind === "agent" ? { subjectAgentId: [...installAgentIds][0] } : {}),
         });
