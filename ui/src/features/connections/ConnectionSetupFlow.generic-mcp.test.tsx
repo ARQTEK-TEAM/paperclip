@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConnectToolAppResult, ToolConnection } from "@paperclipai/shared";
+import { getConnectableAppDefinition, type ConnectToolAppResult, type ToolConnection } from "@paperclipai/shared";
 import { ConnectionSetupFlow } from "./ConnectionSetupFlow";
 
 const fixture = vi.hoisted(() => ({
@@ -406,6 +406,34 @@ describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", 
         name: "SpreadJam for the organization",
       }),
     );
+  });
+
+  it.each([
+    ["https://godot-two.example/mcp", "app-godot"],
+    // A Zapier URL is a curated app, so it must not join the custom app.
+    ["https://mcp.zapier.com/api/v1/connect?token=example", undefined],
+  ])("asks for a new address when adding an account to a custom app (%s)", async (address, applicationId) => {
+    fixture.search = "applicationId=app-godot";
+    fixture.listGallery.mockResolvedValue({
+      apps: [getConnectableAppDefinition("zapier")!],
+      oauthCallbackUrl: CALLBACK_URL,
+      capabilities: { canCreateOrganizationGrant: true, canSetCompanyInstall: true },
+    });
+    fixture.connectApp.mockResolvedValue(oauthConnectResult("conn-godot-2", "shared", "https://godot-two.example/authorize"));
+
+    await renderFlow({ byoOnly: true });
+    await setInputValue(container.querySelector<HTMLInputElement>('[aria-label="MCP server URL"]')!, address);
+    await act(async () => findButton("Continue").click());
+    await settle();
+    await act(async () => findButton("Check link").click());
+    await settle();
+
+    expect(fixture.connectApp).toHaveBeenCalledTimes(1);
+    const payload = fixture.connectApp.mock.calls[0]![1];
+    expect(payload.link).toBe(address);
+    expect(payload.applicationId).toBe(applicationId);
+    expect(payload).not.toHaveProperty("reconnectConnectionId");
+    expect(payload).not.toHaveProperty("resumeConnectionId");
   });
 
   it("auto-reveals the key input when the background probe detects bearer auth", async () => {

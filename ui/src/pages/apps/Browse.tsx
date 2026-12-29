@@ -476,9 +476,14 @@ function connectorAction(
           : {}),
       };
     }
+    // A custom MCP server has no catalog entry to set up from. Its app page only
+    // redirects to the saved connection, so ask for the next server's URL instead.
+    const customMcpServer = row.applications[0]?.type === "mcp_http" && !getConnectableAppDefinition(row.slug);
     return {
       label: "Add account",
-      href: applicationId ? `/apps/app/${applicationId}/permissions` : null,
+      href: !applicationId ? null
+        : customMcpServer ? `/apps/byo?${new URLSearchParams({ applicationId }).toString()}`
+          : `/apps/app/${applicationId}/permissions`,
     };
   }
 
