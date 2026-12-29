@@ -643,6 +643,73 @@ describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", 
     expect(fixture.putConnectionInstalls).not.toHaveBeenCalled();
   });
 
+  // Browsers ignore autocomplete="off" on password fields: a saved Paperclip login
+  // was filled in as the header name and value, and its email blocked the save.
+  it.each([
+    ["Custom headers", 'input[aria-label="Header value"]'],
+    ["Key or token", "#generic-mcp-key"],
+    ["Browser sign-in", "#generic-mcp-client-secret"],
+  ])("keeps saved browser logins out of the %s secret field", async (option, selector) => {
+    await renderFlow({ byoOnly: true });
+    await act(async () => findButton("Change").click());
+    const radio = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((el) =>
+      el.textContent?.includes(option),
+    );
+    await act(async () => radio!.click());
+    if (option === "Browser sign-in") {
+      await act(async () => findButton("Use your own client ID").click());
+    }
+
+    expect(container.querySelector(selector)?.getAttribute("autocomplete")).toBe("new-password");
+  });
+
+  it("shows saved custom header names when editing sign-in and saves a replacement value", async () => {
+    fixture.search = "byo=1&reconnect=conn-headers-1&editAuth=1";
+    const savedConnection = {
+      ...draftConnection("conn-headers-1", "shared"),
+      status: "active",
+      enabled: true,
+      firstSignInPending: false,
+      authKind: "api_key",
+      name: "Godot MCP",
+      config: { url: "https://godot.example.com/mcp", unverifiedServer: true },
+      transportConfig: { url: "https://godot.example.com/mcp", unverifiedServer: true },
+      credentialRefs: [
+        { name: "headers.X-Api-Key", secretId: "secret-1", version: "latest", placement: "header", key: "X-Api-Key", prefix: null },
+      ],
+    };
+    fixture.listApplications.mockResolvedValue({
+      applications: [{ id: savedConnection.applicationId, applicationKey: "app-gallery:link:headers", name: "Godot MCP" }],
+    });
+    fixture.listConnections.mockResolvedValue({ connections: [savedConnection] });
+    fixture.getConnection.mockResolvedValue(savedConnection);
+    fixture.connectApp.mockResolvedValue({
+      connectionId: savedConnection.id,
+      connection: savedConnection,
+      application: { id: savedConnection.applicationId, name: "Godot MCP" },
+      auth: null,
+      actions: { readOnly: [], canMakeChanges: [] },
+    });
+
+    await renderFlow({ byoOnly: true });
+
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Header name"]')?.value).toBe("X-Api-Key");
+    const valueInput = container.querySelector<HTMLInputElement>('input[aria-label="Value for X-Api-Key"]');
+    expect(valueInput?.value).toBe("");
+    await setInputValue(valueInput!, "replacement");
+    await act(async () => findButton("Check link").click());
+    await settle();
+
+    expect(fixture.connectApp).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({
+        authMode: "custom_headers",
+        credentialValues: { "headers.X-Api-Key": "replacement" },
+        reconnectConnectionId: "conn-headers-1",
+      }),
+    );
+  });
+
   it("displays the Cloud MCP OAuth relay callback URL when advertised by the gallery", async () => {
     const relayCallbackUrl = "https://my.paperclip.app/v1/connector/oauth/mcp/callback";
     fixture.listGallery.mockResolvedValue({

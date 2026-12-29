@@ -2099,9 +2099,8 @@ function StandardConnectionSetupFlow({
       setLinkName(savedConnection.name.trim());
       linkNameEditedRef.current = true;
     }
-    const hasCustomHeaderRefs = (savedConnection.credentialRefs ?? []).some(
-      (ref) => ref.placement === "header" && ref.key?.toLowerCase() !== "authorization",
-    );
+    const savedHeaderRefs = (savedConnection.credentialRefs ?? []).filter((ref) => ref.placement === "header" && ref.key);
+    const hasCustomHeaderRefs = savedHeaderRefs.some((ref) => ref.key?.toLowerCase() !== "authorization");
     const shouldPrefillExplicitAuth = editAuthRequested || savedConnection.status === "draft";
     const mappedAuth: GenericMcpAuthMode = savedConnection.authKind === "oauth"
       ? "oauth"
@@ -2113,6 +2112,11 @@ function StandardConnectionSetupFlow({
             ? "none"
             : "auto";
     setLinkAuthMode(mappedAuth);
+    // Values are never read back, but the names are not secret. Without them a
+    // saved connection reopens with a blank row, as if nothing had been saved.
+    if (mappedAuth === "custom_headers") {
+      setLinkHeaders(savedHeaderRefs.map((ref) => ({ ...newCustomHeaderRow(), name: ref.key! })));
+    }
     linkAuthManuallyChangedRef.current = mappedAuth !== "auto";
     const oauthRecord = savedConnection.config?.oauth && typeof savedConnection.config.oauth === "object"
       ? (savedConnection.config.oauth as { clientId?: unknown; clientRegistrationSource?: unknown })

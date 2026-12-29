@@ -232,6 +232,9 @@ export function GenericMcpConnectStep({
     event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
   };
 
+  // The secret fields below use "new-password" because browsers ignore "off" on
+  // password inputs: a saved Paperclip login would fill the secret and put the
+  // operator's email in the text field before it, such as a header name.
   const keyField = (label: string | null) => (
     <div>
       {label ? (
@@ -240,7 +243,7 @@ export function GenericMcpConnectStep({
       <Input
         id="generic-mcp-key"
         type="password"
-        autoComplete="off"
+        autoComplete="new-password"
         aria-label={label ? undefined : "Key or token"}
         value={keyValue}
         onChange={(event) => onKeyChange(event.target.value)}
@@ -271,7 +274,7 @@ export function GenericMcpConnectStep({
               />
               <Input
                 type="password"
-                autoComplete="off"
+                autoComplete="new-password"
                 value={row.value}
                 onChange={(event) => updateHeader(row.id, { value: event.target.value })}
                 placeholder="Value"
@@ -375,7 +378,7 @@ export function GenericMcpConnectStep({
               <Input
                 id="generic-mcp-client-secret"
                 type="password"
-                autoComplete="off"
+                autoComplete="new-password"
                 value={oauthClientSecret}
                 onChange={(event) => onOAuthClientSecretChange(event.target.value)}
                 placeholder="Optional"
