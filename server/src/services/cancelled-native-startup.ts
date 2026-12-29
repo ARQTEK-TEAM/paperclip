@@ -64,12 +64,49 @@ async function failedNativePreparation(db: Db, run: Run, coordinator: Coordinato
     eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id),
   )).limit(1);
   if (result || await nativeStartupHasExecutionEvidence(db, run)) return false;
-  if (!leases.length && run.runnerProfileJson?.remoteWorkspace == null) return !historicalRetryAncestor;
+  // A settled local lease is this server's own directory: no remote allocation can outlive the preparation.
+  if (run.runnerProfileJson?.remoteWorkspace == null && leases.every(lease => lease.provider === "local")
+    && !leases.some(leaseMayStillRun) && (!leases.length || !holdsPreparedFiles(run))) return !historicalRetryAncestor;
   const issueId = run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId;
   return typeof issueId === "string" && leases.length > 0 && leases.every(lease => lease.issueId === issueId
     && lease.metadata?.pendingCleanupInFlight !== true && hasRemoteTerminationReceipt(lease))
     && await hasSettledFailedPreparationEvidence(db, run, historicalRetryAncestor)
     && (!holdsPreparedFiles(run) || await hasVerifiedWorkspaceRepair(db, run));
+}
+
+function leaseMayStillRun(lease: typeof environmentLeases.$inferSelect): boolean {
+  return !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
+    || lease.metadata?.pendingCleanupInFlight === true
+    || lease.provider !== "local" && !hasRemoteTerminationReceipt(lease);
+}
+
+/**
+ * Proof for a person's Retry that a run of any adapter without its own native
+ * preparation proof ended before provider work. The server's bootstrap
+ * certificate is the same one automatic retries replay on, but it is not enough
+ * alone: every retained record must agree. `adapter.invoke` does not contradict
+ * it, because an adapter can record its invocation and then fail to spawn.
+ */
+export async function isUnstartedLegacyExecution(db: Db, run: Run, coordinator: Coordinator | undefined): Promise<boolean> {
+  const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  if (run.status !== "failed" || !run.finishedAt || run.runtimeMode !== "legacy" || coordinator
+    || (claimedAdapterType(run) ?? "paperclip_runner") === "paperclip_runner"
+    || recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false
+    || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
+    || run.nativeIssueId || run.nativeSessionId || run.runnerProfileJson?.nativeExecutionInput != null
+    || run.runnerProfileJson?.nativeWorkspaceSync != null || holdsPreparedFiles(run)
+    || await preparerMayStillUnwind(run)) return false;
+  const [leases, [result], [execution]] = await Promise.all([
+    db.select().from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id))),
+    db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+      eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1),
+    db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+      executionStartedEventPredicate(), sql`(${heartbeatRunEvents.eventType} <> 'adapter.invoke'
+        or ${heartbeatRunEvents.sourceEventId} is not null)`)).limit(1),
+  ]);
+  return !result && !execution && !leases.some(leaseMayStillRun);
 }
 
 function holdsPreparedFiles(run: Run) {
@@ -169,9 +206,7 @@ export async function isInterruptedNativePreparation(db: Db, run: Run): Promise<
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
   ));
-  if (leases.some(lease => !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
-    || lease.metadata?.pendingCleanupInFlight === true
-    || lease.provider !== "local" && !hasRemoteTerminationReceipt(lease))) return false;
+  if (leases.some(leaseMayStillRun)) return false;
   if (hasRequiredWorkspaceRecovery(run.resultJson) || run.runnerProfileJson?.remoteWorkspace != null
     || run.runnerProfileJson?.nativeWorkspaceSync != null) return hasVerifiedWorkspaceRepair(db, run);
   return run.resultJson?.workspaceRestoreFailure == null;
