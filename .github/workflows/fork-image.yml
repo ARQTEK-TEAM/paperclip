@@ -10,19 +10,24 @@ on:
   push:
     branches:
       - "master"
+  # A change to this workflow builds and boots its own image before the merge.
+  # That run never moves `:latest`.
+  pull_request:
+    paths:
+      - ".github/workflows/fork-image.yml"
   workflow_dispatch:
 
 permissions: {}
 
-# One publication at a time, so an older build cannot move `:latest` backwards.
+# One publication at a time for each ref, so an older build cannot move `:latest` backwards.
 concurrency:
-  group: fork-image
+  group: fork-image-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
     name: Build and push the commit image
-    if: github.repository != 'paperclipai/paperclip' && github.ref == 'refs/heads/master'
+    if: github.repository != 'paperclipai/paperclip' && (github.ref == 'refs/heads/master' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -149,6 +154,7 @@ jobs:
           exit 1
 
       - name: Move latest
+        if: github.ref == 'refs/heads/master'
         run: |
           set -euo pipefail
           docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE@$DIGEST"
