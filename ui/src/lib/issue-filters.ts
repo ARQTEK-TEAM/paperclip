@@ -411,6 +411,30 @@ export function isBoardVisibleByDefault(issue: Issue): boolean {
   return !isAgentCreatedIssue(issue);
 }
 
+/**
+ * Agent-created subtasks that belong to a task visible by default, through
+ * agent-created parents only. Standalone agent-created tasks are left out.
+ */
+export function agentSubtaskIdsUnderVisibleTasks(issues: readonly Issue[]): Set<string> {
+  const childrenByParentId = new Map<string, Issue[]>();
+  for (const issue of issues) {
+    if (!issue.parentId) continue;
+    const siblings = childrenByParentId.get(issue.parentId);
+    if (siblings) siblings.push(issue);
+    else childrenByParentId.set(issue.parentId, [issue]);
+  }
+  const included = new Set<string>();
+  const queue = issues.filter(isBoardVisibleByDefault).map((issue) => issue.id);
+  for (let i = 0; i < queue.length; i += 1) {
+    for (const child of childrenByParentId.get(queue[i]!) ?? []) {
+      if (!child.createdByAgentId || child.createdByUserId || included.has(child.id)) continue;
+      included.add(child.id);
+      queue.push(child.id);
+    }
+  }
+  return included;
+}
+
 export function applyIssueFilters(
   issues: Issue[],
   state: IssueFilterState,

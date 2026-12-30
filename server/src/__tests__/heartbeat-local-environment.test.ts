@@ -4,18 +4,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { LiveEvent } from "@paperclipai/shared";
 import {
+  activityLog,
   agents,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   environmentLeases,
   environments,
+  issues,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { subscribeCompanyLiveEvents } from "../services/live-events.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -165,6 +171,71 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
       driver: "local",
       leaseId: leases[0]?.id,
     });
+  });
+
+  it("announces the automatic task checkout without recording it as run activity", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: userId, name: "Responsible", email: `${userId}@example.com`, emailVerified: true,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: userId,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "ProcessAgent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner",
+    });
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Blocked task", status: "blocked", assigneeAgentId: agentId,
+    });
+    const statusesAtAnnouncement: Promise<string | undefined>[] = [];
+    const announcements: LiveEvent[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
+      if (event.type !== "activity.logged" || event.payload.action !== "issue.checked_out") return;
+      announcements.push(event);
+      statusesAtAnnouncement.push(db.select({ status: issues.status }).from(issues)
+        .where(eq(issues.id, issueId)).then((rows) => rows[0]?.status));
+    });
+    try {
+      const run = await heartbeat.wakeup(agentId, {
+        source: "assignment",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        payload: { issueId },
+        contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      });
+      expect(run).not.toBeNull();
+      const finished = await waitForRunToFinish(heartbeat, run!.id);
+      expect(finished?.status).toBe("succeeded");
+
+      expect(announcements.map((event) => event.payload)).toEqual([
+        expect.objectContaining({ entityType: "issue", entityId: issueId, runId: run!.id,
+          details: expect.objectContaining({ status: "in_progress" }) }),
+      ]);
+      expect(await Promise.all(statusesAtAnnouncement)).toEqual(["in_progress"]);
+      expect(await db.select({ id: activityLog.id }).from(activityLog)
+        .where(and(eq(activityLog.runId, run!.id), eq(activityLog.action, "issue.checked_out")))).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("injects run-scoped Paperclip env into process agents", async () => {

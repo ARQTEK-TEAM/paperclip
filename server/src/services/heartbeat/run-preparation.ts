@@ -21,6 +21,7 @@ import { explicitOperatorRunIdentity } from "../run-identity.js";
 import {
   type DurableChatWakeupRequest,
 } from "../durable-chat-wakeup.js";
+import { publishLiveEvent } from "../live-events.js";
 import { createHash } from "node:crypto";
 import {
   and,
@@ -134,6 +135,39 @@ export const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
 const PAPERCLIP_AGENT_MESSAGE_KEY = "paperclipAgentMessage";
 
 export const PAPERCLIP_HARNESS_CHECKOUT_KEY = "paperclipHarnessCheckedOut";
+
+/**
+ * Tells open task lists and boards that a run took its task. The run status
+ * event does not refresh them, and it is sent before the checkout commits.
+ *
+ * This is a live event only. An activity row carrying this run's id would count
+ * as evidence of agent progress when the run's liveness is classified.
+ */
+export function publishHarnessCheckout(input: {
+  issue: { id: string; companyId: string; identifier: string | null; status: string };
+  agentId: string;
+  runId: string;
+}) {
+  publishLiveEvent({
+    companyId: input.issue.companyId,
+    type: "activity.logged",
+    payload: {
+      issueId: input.issue.id,
+      actorType: "system",
+      actorId: "heartbeat",
+      action: "issue.checked_out",
+      entityType: "issue",
+      entityId: input.issue.id,
+      agentId: input.agentId,
+      runId: input.runId,
+      details: {
+        agentId: input.agentId,
+        identifier: input.issue.identifier,
+        status: input.issue.status,
+      },
+    },
+  });
+}
 
 export const PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY =
   "paperclipExternalChatExecutionBound";

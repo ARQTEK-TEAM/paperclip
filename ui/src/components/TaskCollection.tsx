@@ -567,10 +567,10 @@ export function TaskCollection({
                 )}
               </div>
               {collection.layout === "board" ? (
-                collection.matchingItems.length ? (
+                collection.boardItems.length ? (
                   <KanbanBoard
                     showOverflowFades
-                    issues={collection.matchingItems.map((item) => enrichIssueRow(item.issue))}
+                    issues={collection.boardItems.map((item) => enrichIssueRow(item.issue))}
                     agents={agents}
                     liveIssueIds={kanbanLiveIssueIds}
                     onUpdateIssue={onUpdateIssue}

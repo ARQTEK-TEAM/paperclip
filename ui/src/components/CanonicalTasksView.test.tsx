@@ -357,6 +357,29 @@ describe("CanonicalTasksView", () => {
     expect(container.querySelector('button[aria-label="Collapse Human parent task"]')).toBeTruthy();
   });
 
+  it("shows agent-created subtasks of visible tasks on the board, within the other filters", async () => {
+    localStorage.setItem(JSON.stringify(["paperclip:project-task-layout:v1", COMPANY_ID, USER_ID]), "board");
+    const agentCreated = { createdByUserId: null, createdByAgentId: "agent-1", projectId: PROJECT_ID };
+    mockIssues = [
+      makeIssue({ id: "parent", identifier: "PAP-20", title: "Human parent", status: "blocked", displayStatus: "blocked", projectId: PROJECT_ID }),
+      makeIssue({ id: "child", identifier: "PAP-21", parentId: "parent", title: "Agent child", ...agentCreated }),
+      makeIssue({ id: "grandchild", identifier: "PAP-22", parentId: "child", title: "Agent grandchild", status: "done", displayStatus: "done", ...agentCreated }),
+      makeIssue({ id: "standalone", identifier: "PAP-23", title: "Standalone agent task", ...agentCreated }),
+    ];
+    const cards = () => [...container.querySelectorAll("[data-issue-row-details]")]
+      .filter((card) => card.className.includes("cursor-grab"))
+      .map((card) => card.getAttribute("data-issue-row-details"));
+
+    await renderView("/ACME/projects/platform-core/issues", { projectId: PROJECT_ID, projectName: "Platform Core" });
+    expect(cards()).toEqual(["child", "parent", "grandchild"]);
+
+    // The subtask matches even though its parent does not; the finished one stays filtered out.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await renderView("/ACME/projects/platform-core/issues?status=in_progress", { projectId: PROJECT_ID, projectName: "Platform Core" });
+    expect(cards()).toEqual(["child"]);
+  });
+
   it("does not re-include filtered-out siblings under an ancestor-only parent and runs in O(N) on a deep reverse-ordered chain", () => {
     // 1. Ancestor-only parent whose matching child passes a status filter must NOT pull in filtered-out siblings.
     const parent = { issue: makeIssue({ id: "p1", status: "todo", createdByUserId: USER_ID }) as unknown as Issue };
