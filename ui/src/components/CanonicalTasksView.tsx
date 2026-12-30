@@ -916,10 +916,10 @@ export function CanonicalTasksView({
                 ) : empty}
               </div>
               {collection.layout === "board" ? (
-                collection.matchingItems.length ? (
+                collection.boardItems.length ? (
                   <KanbanBoard
                     showOverflowFades
-                    issues={collection.matchingItems.map((item) => enrichIssueRow(item.issue))}
+                    issues={collection.boardItems.map((item) => enrichIssueRow(item.issue))}
                     agents={agents.data}
                     liveIssueIds={liveIssueIds}
                     onUpdateIssue={(id, data) => update.mutate({ id, data })}

@@ -203,6 +203,7 @@ import {
   MANAGED_GITHUB_TOKEN_KEYS,
   configuredPaperclipApiBaseUrl,
   createHeartbeatRunPreparation,
+  publishHarnessCheckout,
 } from "./heartbeat/run-preparation.js";
 export {
   ConfigurationIncompleteFailure,
@@ -2631,6 +2632,7 @@ export function heartbeatService(
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          publishHarnessCheckout({ issue: checkedOutIssue, agentId: agent.id, runId: run.id });
         } catch (error) {
           if (!isCheckoutConflictError(error)) throw error;
           const staleness = await runDispatch.cancelStaleQueuedRun({
@@ -2781,6 +2783,7 @@ export function heartbeatService(
             { companyId: agent.companyId, includeLabels: false },
           ));
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          publishHarnessCheckout({ issue: checkedOutIssue, agentId: agent.id, runId: run.id });
         } catch (error) {
           if (!isCheckoutConflictError(error)) {
             await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);

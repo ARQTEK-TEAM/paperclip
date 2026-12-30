@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { includeTaskListAncestors, type TaskListItem } from "@/components/TaskList";
-import { applyIssueFilters, countActiveIssueFilters, defaultIssueFilterState, type IssueFilterState } from "@/lib/issue-filters";
+import { agentSubtaskIdsUnderVisibleTasks, applyIssueFilters, countActiveIssueFilters, defaultIssueFilterState, isBoardVisibleByDefault, type IssueFilterState } from "@/lib/issue-filters";
 import { loadTaskListView, matchesTaskListView, saveTaskListView, type TaskListView } from "@/lib/task-list-views";
 import { useIssueUpdatedFilterNow } from "./useIssueUpdatedFilterNow";
 import { useOptionalCompanyLabelCatalog } from "./useOptionalCompanyLabelCatalog";
@@ -59,19 +59,26 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
     () => new Map(companyLabelCatalog.map((label) => [label.id, label])),
     [companyLabelCatalog],
   );
-  const filteredIds = useMemo(
-    () => new Set(applyIssueFilters(companyIssues, filters, userId, enableAgentCreatedVisibilityFilter, liveIssueIds, { labelCatalogById }, updatedFilterNow).map(issue => issue.id)),
-    [companyIssues, filters, userId, enableAgentCreatedVisibilityFilter, liveIssueIds, labelCatalogById, updatedFilterNow],
-  );
   const normalizedQuery = query.trim().toLocaleLowerCase();
+  const matchesScope = (item: TaskListItem) => matchesTaskListView(view, item.issue, Boolean(item.unread), userId)
+    && (searchMode === "server" || [item.issue.title, item.issue.identifier, item.issue.description, item.createdBy, item.assignee, item.issue.project?.name,
+      ...(item.issue.labels ?? []).map(label => label.name),
+      ...Object.entries(item.issue.kvLabels ?? {}).flatMap(([k, v]) => v === "" ? [k] : [k, v, `${k}=${v}`])].some(value => value?.toLocaleLowerCase().includes(normalizedQuery)));
+  const matchItems = (hideAgentCreated: boolean) => {
+    const ids = new Set(applyIssueFilters(companyIssues, filters, userId, hideAgentCreated, liveIssueIds, { labelCatalogById }, updatedFilterNow).map(issue => issue.id));
+    return companyItems.filter(item => ids.has(item.issue.id) && matchesScope(item));
+  };
   const matchingItems = useMemo(
-    () => companyItems.filter(item => filteredIds.has(item.issue.id)
-      && matchesTaskListView(view, item.issue, Boolean(item.unread), userId)
-      && (searchMode === "server" || [item.issue.title, item.issue.identifier, item.issue.description, item.createdBy, item.assignee, item.issue.project?.name,
-        ...(item.issue.labels ?? []).map(label => label.name),
-        ...Object.entries(item.issue.kvLabels ?? {}).flatMap(([k, v]) => v === "" ? [k] : [k, v, `${k}=${v}`])].some(value => value?.toLocaleLowerCase().includes(normalizedQuery)))),
-    [companyItems, filteredIds, view, userId, searchMode, normalizedQuery],
+    () => matchItems(enableAgentCreatedVisibilityFilter),
+    [companyItems, companyIssues, filters, userId, enableAgentCreatedVisibilityFilter, liveIssueIds, labelCatalogById, updatedFilterNow, view, searchMode, normalizedQuery],
   );
+  const hidesAgentCreated = enableAgentCreatedVisibilityFilter && !filters.showAgentCreatedTasks && !filters.routineTasksOnly;
+  // A board has no nesting, so agent-created subtasks need their own cards.
+  const boardItems = useMemo(() => {
+    if (layout !== "board" || !hidesAgentCreated) return matchingItems;
+    const shown = agentSubtaskIdsUnderVisibleTasks(companyIssues);
+    return matchItems(false).filter(item => isBoardVisibleByDefault(item.issue) || shown.has(item.issue.id));
+  }, [layout, hidesAgentCreated, matchingItems]);
   const visibleItems = useMemo(() => includeTaskListAncestors(companyItems, matchingItems), [companyItems, matchingItems]);
   const parentIds = useMemo(() => new Set(companyItems.flatMap(item => item.issue.parentId ? [item.issue.parentId] : [])), [companyItems]);
   const allExpanded = ![...parentIds].some(id => collapsedIds.has(id));
@@ -91,7 +98,7 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
 
   return {
     query, setQuery, view, setView, layout, setLayout: onLayoutChange ?? setLayoutState, filters, updateFilters, clear,
-    companyItems, matchingItems, visibleItems, creators,
+    companyItems, matchingItems, boardItems, visibleItems, creators,
     collapsedIds, setCollapsedIds, allExpanded,
     toggleExpanded: () => setCollapsedIds(allExpanded ? parentIds : expanded),
     activeFilterCount, narrowed: Boolean(normalizedQuery || activeFilterCount || view !== "all"),
