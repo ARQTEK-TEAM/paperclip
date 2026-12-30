@@ -95,7 +95,8 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
       <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground">
         <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
         <span className="min-w-0 flex-1">{describeError(error).body}</span>
-        {canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+        {/* A saved Retry that another click cannot change offers no button, as in the task's own status below. */}
+        {canRetry && !(presentation?.retryWait && !presentation.canRetry) && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>
   );

@@ -12,6 +12,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readFailedPreparationSettlement } from "./failed-preparation-settlement.js";
 import { failedPreparationOwnsBoundedRetry } from "./failed-preparation-retry.js";
+import { isRepairSuppressedBeforeDispatch } from "./task-retry-eligibility.js";
 import { hasVerifiedPreparationLog } from "./verified-preparation-log.js";
 import { executionStartedEventPredicate, isPreDispatchResourceWait, noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.js";
 
@@ -86,12 +87,14 @@ function leaseMayStillRun(lease: typeof environmentLeases.$inferSelect): boolean
  * certificate is the same one automatic retries replay on, but it is not enough
  * alone: every retained record must agree. `adapter.invoke` does not contradict
  * it, because an adapter can record its invocation and then fail to spawn.
+ * A repair run that the dispatch gate cancelled carries the same proof in its
+ * error code.
  */
 export async function isUnstartedLegacyExecution(db: Db, run: Run, coordinator: Coordinator | undefined): Promise<boolean> {
   const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
-  if (run.status !== "failed" || !run.finishedAt || run.runtimeMode !== "legacy" || coordinator
-    || (claimedAdapterType(run) ?? "paperclip_runner") === "paperclip_runner"
-    || recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false
+  const failedBeforeWork = run.status === "failed" && (claimedAdapterType(run) ?? "paperclip_runner") !== "paperclip_runner"
+    && recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
+  if (!failedBeforeWork && !isRepairSuppressedBeforeDispatch(run) || !run.finishedAt || run.runtimeMode !== "legacy" || coordinator
     || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
     || run.nativeIssueId || run.nativeSessionId || run.runnerProfileJson?.nativeExecutionInput != null
     || run.runnerProfileJson?.nativeWorkspaceSync != null || holdsPreparedFiles(run)
