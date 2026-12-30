@@ -32,6 +32,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
+import { isRepairSuppressedBeforeDispatch } from "./task-retry-eligibility.js";
 import { isReplacedPreparation } from "./server-replacement-interruption.js";
 import { logActivity } from "./activity-log.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
@@ -75,6 +76,8 @@ export function legacyExecutionNeedsReconciliation(
     return false;
   // A fresh model turn cannot repair or verify unrestored files.
   if (run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson)) return true;
+  // The gate cancelled this automatic repair before dispatch: no action to reconcile.
+  if (isRepairSuppressedBeforeDispatch(run)) return false;
   // Both Claude engines return this from preflight, before any provider actions.
   if (isClaudeCodeVersionFailure(run)) return false;
   // A fresh conversation turn lets the agent decide what remains. The retry

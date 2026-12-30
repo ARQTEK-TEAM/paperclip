@@ -340,6 +340,11 @@ Include it in `createServerAdapter()`:
 return { type, execute, testEnvironment, sessionCodec, /* ... */ };
 ```
 
+A session codec also tells Paperclip that a new turn continues a conversation.
+If a server restart stops a run, a person can then press Retry or send a message
+to continue. Paperclip first checks that the previous process stopped, so report
+the process with `ctx.onSpawn`.
+
 ## Optional: Skills Sync
 
 If your agent runtime supports skills/plugins, implement `listSkills` and `syncSkills`:

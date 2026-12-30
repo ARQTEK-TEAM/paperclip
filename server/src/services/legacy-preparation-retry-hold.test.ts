@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, executionWorkspaces,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { drainHeartbeatRunsToQuiescence } from "../__tests__/helpers/drain-heartbeat-runs.js";
@@ -12,6 +12,10 @@ import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded
 import { requestTaskRetry } from "./task-retry.js";
 import { heartbeatService } from "./heartbeat.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
+import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
+import { registerServerAdapter, unregisterServerAdapter } from "../adapters/registry.js";
+import type { ServerAdapterModule } from "../adapters/types.js";
 
 describe("Retry of a legacy preparation that automatic recovery stopped", () => {
   let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -309,6 +313,154 @@ describe("Retry of a legacy preparation that automatic recovery stopped", () => 
       expect(await retryUnstarted(f)).toMatchObject({ status: "deferred_issue_execution", runId: null,
         payload: { executionWait: { reason: "previous_execution_unverified" } } });
     });
+
+  const DEAD_PID = 2_147_483_000;
+  /** A run whose agent was already working when a graceful server shutdown stopped it. */
+  async function seedShutdownInterrupted(adapterType: string) {
+    const f = await seedUnstarted(adapterType);
+    await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", signal: "SIGTERM",
+      error: "Interrupted by graceful server shutdown (SIGTERM)", executionStage: "dispatching",
+      processPid: DEAD_PID, processStartedAt: new Date(Date.now() - 8_000), resultJson: { stopReason: "interrupted" },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(heartbeatRunEvents).values([
+      { companyId: f.companyId, agentId: f.agentId, runId: f.runId, seq: 1, eventType: "adapter.invoke", stream: "system", payload: { adapterType } },
+      { companyId: f.companyId, agentId: f.agentId, runId: f.runId, seq: 2, eventType: "tool.execution.started", stream: "system" },
+    ]);
+    return f;
+  }
+  async function withExternalAdapter(extra: Partial<ServerAdapterModule>, run: (type: string) => Promise<void>) {
+    const type = `external_agent_${randomUUID().slice(0, 8)}`;
+    registerServerAdapter({ type, execute: async () => { throw new Error("not dispatched"); },
+      testEnvironment: async () => { throw new Error("not tested"); }, ...extra });
+    try { await run(type); } finally { unregisterServerAdapter(type); }
+  }
+  const sessionCodec: ServerAdapterModule["sessionCodec"] = { deserialize: () => null, serialize: () => null };
+
+  it("continues an external agent that a server shutdown stopped while it was working", async () => {
+    await withExternalAdapter({ sessionCodec }, async type => {
+      const f = await seedShutdownInterrupted(type);
+      await occupyAgent(f);
+      const wake = await retryUnstarted(f);
+      expect(wake.payload?.executionWait).toBeUndefined();
+      expect(wake).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+      expect(successor).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: f.runId } });
+      // The earlier actions stay unknown: the new turn has to check them.
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+      expect(hold!.evidence).toMatchObject({ automaticRecovery: { actionOutcome: "unknown", replay: "explicit_user_continuation" } });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    });
+  });
+
+  it("starts a Retry that an older server refused, without another click", async () => {
+    await withExternalAdapter({ sessionCodec }, async type => {
+      const f = await seedShutdownInterrupted(type);
+      await occupyAgent(f);
+      const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board",
+        observedRunId: f.runId, idempotencyKey: randomUUID(), actorSource: "local_implicit" });
+      const saved = eq(agentWakeupRequests.id, receipt.requestId!);
+      await db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}',
+        '{"reason":"previous_execution_unverified","message":"Unverified."}'::jsonb)` }).where(saved);
+      await heartbeatService(db).resumeExecutionWaitComments();
+      expect((await db.select().from(agentWakeupRequests).where(saved))[0]).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+    });
+  });
+
+  it.each([
+    ["the process is still alive", { sessionCodec }, { processPid: process.pid }, "process_running"],
+    ["no process was recorded", { sessionCodec }, { processPid: null, processStartedAt: null }, "process_identity_missing"],
+    ["the adapter keeps no conversation", {}, {}, "previous_execution_unverified"],
+    ["the adapter's work runs on another host", { sessionCodec, startsNoHostProcess: true }, {}, "previous_execution_unverified"],
+  ] as const)("holds a Retry of an interrupted external run when %s", async (_name, adapter, run, reason) => {
+    await withExternalAdapter(adapter, async type => {
+      const f = await seedShutdownInterrupted(type);
+      await occupyAgent(f);
+      if (Object.keys(run).length) await db.update(heartbeatRuns).set(run).where(eq(heartbeatRuns.id, f.runId));
+      expect(await retryUnstarted(f)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+        payload: { executionWait: { reason } } });
+    });
+  });
+
+  it("does not repeat an interrupted process run", async () => {
+    const f = await seedShutdownInterrupted("process");
+    await occupyAgent(f);
+    expect(await retryUnstarted(f)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { executionWait: { reason: "previous_execution_unverified" } } });
+  });
+
+  /** An automatic repair run that the dispatch gate cancelled because the task had already moved on. */
+  async function addSuppressedRepair(f: Awaited<ReturnType<typeof seedUnstarted>>, adapterType: string, status = "cancelled") {
+    const id = randomUUID(), at = new Date(Date.now() - 1_000);
+    const [run] = await db.insert(heartbeatRuns).values({ id, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, status,
+      runtimeMode: "legacy", executionStage: "dispatching", createdAt: at, startedAt: at,
+      runnerProfileJson: { adapterDispatch: { adapterType } }, contextSnapshot: { issueId: f.issueId, legacyDispositionEpisode: { id: f.runId } },
+      ...(status === "cancelled" ? { finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
+        error: "Disposition repair suppressed: recorded_disposition" } : {}) }).returning();
+    return run!;
+  }
+  /** The hold that an older server recorded for the suppressed repair, replacing the interrupted run's own hold. */
+  async function holdOnSuppressedRepair(f: Awaited<ReturnType<typeof seedUnstarted>>, adapterType: string) {
+    const repair = await addSuppressedRepair(f, adapterType);
+    await db.update(issueRecoveryActions).set({ fingerprint: `legacy-execution:${repair.id}`,
+      evidence: { runId: repair.id, automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", actionOutcome: "unknown" } },
+    }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    return repair;
+  }
+
+  it("records no recovery hold for a repair run that was cancelled before dispatch", async () => {
+    const f = await seedUnstarted("process");
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const repair = await addSuppressedRepair(f, "process", "running");
+    const updated = await terminalizeLegacyExecution({ db, run: repair, status: "cancelled", fromStatuses: ["running"], reconcileIfNeeded: true,
+      patch: { finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed", error: "Disposition repair suppressed: recorded_disposition" } });
+    expect(updated).toMatchObject({ status: "cancelled" });
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toEqual([]);
+  });
+
+  it.each(["external", "claude_local"])("continues the interrupted run past a hold on a cancelled repair run: %s", async kind => {
+    await withExternalAdapter({ sessionCodec }, async external => {
+      const type = kind === "external" ? external : kind;
+      const f = await seedShutdownInterrupted(type);
+      await holdOnSuppressedRepair(f, type);
+      await occupyAgent(f);
+      const wake = await retryUnstarted(f);
+      expect(wake.payload?.executionWait).toBeUndefined();
+      expect(wake).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+      expect(successor).toMatchObject({ contextSnapshot: { previousRunId: f.runId } });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    });
+  });
+
+  it.each(["interrupted_hold", "both_holds"])("starts a new message after the interrupted run: %s", async holds => {
+    await withExternalAdapter({ sessionCodec }, async type => {
+      const f = await seedShutdownInterrupted(type);
+      if (holds === "both_holds") {
+        const repair = await addSuppressedRepair(f, type);
+        await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+          cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${repair.id}`, status: "resolved", outcome: "blocked",
+          nextAction: "Press Retry.", evidence: { runId: repair.id, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } } });
+      }
+      // The repair run may still have been settling when the person wrote.
+      const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+        authorUserId: "board", body: "Please continue", createdAt: new Date(Date.now() - 500) }).returning();
+      expect(await admitExplicitNativeContinuation({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
+        actorType: "user", actorId: "board", reason: "issue_commented", commentId: comment!.id, successorRunId: randomUUID() }))
+        .toMatchObject({ previousRunId: f.runId, commentId: comment!.id });
+    });
+  });
+
+  it.each(["process_running", "repair_recorded_work"])("still holds behind a cancelled repair run when %s", async gate => {
+    await withExternalAdapter({ sessionCodec }, async type => {
+      const f = await seedShutdownInterrupted(type);
+      const repair = await holdOnSuppressedRepair(f, type);
+      await occupyAgent(f);
+      if (gate === "process_running") await db.update(heartbeatRuns).set({ processPid: process.pid }).where(eq(heartbeatRuns.id, f.runId));
+      else await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: repair.id, seq: 1,
+        eventType: "tool.execution.started", stream: "system" });
+      expect(await retryUnstarted(f)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    });
+  });
 
   // The Retry answer must never say "accepted" for a request that admission
   // refuses for a reason another click cannot change. Here the stopped

@@ -10,6 +10,11 @@ const UNSTARTED_SUPERSEDED_RUN_CODES = [
 ];
 const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
 
+/** The dispatch gate wrote this code and returned without calling the adapter. The run did no work. */
+export function isRepairSuppressedBeforeDispatch(run: { status: string; errorCode: string | null | undefined }): boolean {
+  return run.status === "cancelled" && run.errorCode === PRE_DISPATCH_SUPPRESSED_REPAIR_CODE;
+}
+
 export function isSuppressedDispositionRepairRun(run: {
   status: string;
   errorCode: string | null | undefined;

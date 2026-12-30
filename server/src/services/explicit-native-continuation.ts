@@ -5,6 +5,7 @@ import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type Du
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
+import { isRepairSuppressedBeforeDispatch, loadLatestAttemptRunIdsForIssues } from "./task-retry-eligibility.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy } from "./task-retry.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { readSystemRecovery, savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
@@ -35,7 +36,8 @@ import { persistActivity } from "./activity-log.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
-import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
+import { historicalAdapterType } from "./conversation-continuation.js";
+import { acceptsConversationTurn } from "./conversation-turn-adapter.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { CHAT_CONVERSATION_ID_KEY, DEFERRED_WAKE_CONTEXT_KEY, readWakeChatConversationId } from "../lib/queued-comment-context.js";
 import { readObject } from "../lib/objects.js";
@@ -256,7 +258,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (!agent) return null;
   // Continuing a process, webhook or gateway run could repeat its action. A
   // person's Retry may start one again only when every held run provably never started.
-  const requiresUnstartedSource = !isConversationAdapter(agent.adapterType) && agent.adapterType !== "paperclip_runner";
+  const requiresUnstartedSource = !acceptsConversationTurn(agent.adapterType) && agent.adapterType !== "paperclip_runner";
   if (requiresUnstartedSource && !taskRetry) return null;
   const agentIsNative = agent.adapterType === "paperclip_runner";
   const interruptIntent = interruptQueue?.payload?.queuedCommentInterrupt as Record<string, unknown> | undefined;
@@ -327,6 +329,22 @@ export async function admitExplicitNativeContinuation(input: {
       sourceChecks.push({ cause: "native_continuation_requires_reconciliation", evidence: { runId: latest.id } });
     }
   }
+  // An older server held an automatic repair that never started, and that hold
+  // could replace the one on the attempt before it. Check that attempt too: the
+  // loop below verifies that it stopped.
+  if (sourceChecks.length) {
+    const heldRunIds = sourceChecks.map(source => source.evidence.runId ?? source.evidence.sourceRunId)
+      .filter((id): id is string => typeof id === "string" && isCanonicalExecutionUuid(id));
+    const held = heldRunIds.length ? await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, heldRunIds))) : [];
+    if (held.length && heldRunIds.length === sourceChecks.length && held.every(isRepairSuppressedBeforeDispatch)) {
+      const latestId = (await loadLatestAttemptRunIdsForIssues(db, companyId, [issueId])).get(issueId);
+      const [latest] = latestId ? await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, latestId))) : [];
+      if (latestId && latest && terminal.includes(latest.status))
+        sourceChecks.push({ cause: "legacy_execution_requires_reconciliation", evidence: { runId: latestId } });
+    }
+  }
   if (taskRetry && !sourceChecks.some(source => (source.evidence.runId ?? source.evidence.sourceRunId) === taskRetry.sourceRunId)) {
     const { busy, coordinator } = await lockSourceCoordinator(db, companyId, taskRetry.sourceRunId);
     if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
@@ -380,12 +398,13 @@ export async function admitExplicitNativeContinuation(input: {
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
+    const suppressedRepair = isRepairSuppressedBeforeDispatch(run) && await isUnstartedLegacyExecution(db, run, coordinator);
+    if (!suppressedRepair && !queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       return blocked("message_predates_stop",
         "This message arrived before the previous run stopped. Send a new message to continue.");
     }
-    const failedPreparation = await isFailedNativePreparation(db, run, coordinator)
+    const failedPreparation = suppressedRepair || await isFailedNativePreparation(db, run, coordinator)
       || taskRetry?.sourceRunId === run.id && run.errorCode === "adapter_failed"
         && await isFailedNativePreparationRetryAncestor(db, run, coordinator)
       || Boolean(taskRetry) && await isUnstartedLegacyExecution(db, run, coordinator);
@@ -409,7 +428,7 @@ export async function admitExplicitNativeContinuation(input: {
       queuedRequestId: input.queuedCommentRequestId ?? savedChatRequestId });
     const legacyUserTurn = failedPreparation || run.runtimeMode === "legacy" &&
       action.cause === "legacy_execution_requires_reconciliation" &&
-      (isConversationAdapter(agent.adapterType) ||
+      (acceptsConversationTurn(agent.adapterType) ||
         (agent.adapterType === "paperclip_runner" && (freshIntent || await hasVerifiedWorkspaceRepair(db, run))));
     // Saved input is a request for a new turn, never permission to undo an
     // operator Stop or redeliver a message already consumed by this run.
@@ -420,7 +439,7 @@ export async function admitExplicitNativeContinuation(input: {
       historicalAdapter = await historicalAdapterType(db, run);
       // A settings change never converts a known process/webhook execution into
       // a conversation. Those adapters retain their reconciliation contract.
-      if (historicalAdapter && !isConversationAdapter(historicalAdapter)) {
+      if (historicalAdapter && !acceptsConversationTurn(historicalAdapter)) {
         if (!(taskRetry && run.id !== taskRetry.sourceRunId && freshIntent && agentIsNative &&
               historicalAdapter === "paperclip_runner" && run.status === "failed"))
           return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
@@ -512,10 +531,10 @@ export async function admitExplicitNativeContinuation(input: {
         !(queuedInterrupt && response?.source.requiresFreshSession && run.runtimeMode === "native")) return null;
     // A saved native message sent after Stop is a new user direction. Older
     // input cannot restart a cancelled run merely because it is still queued.
-    if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
+    if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission && !suppressedRepair &&
         !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
-    if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup)
+    if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup && !suppressedRepair)
       return blocked("cancelled_by_operator", "Inspect the stopped run and send a new message to continue.");
     if (cancelledStartup) cancelledStartupIds.add(run.id);
     if (run.runtimeMode !== "native" && !unusedAdmission && !legacyUserTurn && !cancelledStartup) return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
@@ -675,7 +694,8 @@ export async function admitExplicitNativeContinuation(input: {
   )).limit(1);
   if (active) return blocked("execution_active", "Waiting for the current run. Your message is saved.");
   const previous = taskRetry ? sources.find(run => run.id === taskRetry.sourceRunId)!
-    : executedSources.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;
+    : executedSources.sort((a, b) => Number(isRepairSuppressedBeforeDispatch(a)) - Number(isRepairSuppressedBeforeDispatch(b))
+        || b.createdAt.getTime() - a.createdAt.getTime())[0]!;
   // Prove required task history is available before retiring any hold.
   await buildExecutionContinuation({ db, companyId, issueId, agentId,
     context: { previousRunId: previous.id, wakeCommentId: commentId },

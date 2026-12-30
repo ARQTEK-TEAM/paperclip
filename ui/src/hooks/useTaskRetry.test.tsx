@@ -60,6 +60,17 @@ describe("optimistic task Retry", () => {
     await render({ ...waiting, interruption: { ...presentation, state: "working", canRetry: false } } as Issue);
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
+  it.each([
+    ["hides Retry when the refusal cannot change with another click", false],
+    ["keeps Retry when the task still offers it", true],
+  ])("%s", async (_label, canRetry) => {
+    const message = "Paperclip can't confirm that the previous attempt stopped.";
+    await act(async () => root.render(<ExecutionBlockerNotice canRetry onRetry={() => {}} error={new Error(message)}
+      presentation={{ intentId: "intent", responsibility: "system", state: "failed", canRetry, nextRetryAt: null, userAction: null,
+        sourceRunIds: ["failed-run"], observedRunId: "failed-run", retryWait: { reason: "previous_execution_unverified", message } }} />));
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(message);
+    expect(container.querySelector('[data-testid="task-execution-retry"]') !== null).toBe(canRetry);
+  });
   it("sends the move-forward intent from the offer and says plainly when the task already moved on", async () => {
     const presentation = { intentId: null, responsibility: "system" as const, state: "working" as const, canRetry: true,
       retryAction: "move_forward" as const, nextRetryAt: null, userAction: null, sourceRunIds: ["continuation"], observedRunId: "continuation" };
