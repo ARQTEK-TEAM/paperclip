@@ -1234,6 +1234,11 @@ async function hydrateVisibleIssueComment(
       }
       return true;
     }
+    // A comments read already in flight can predate this comment and would
+    // remove it from the thread when it lands. Replace that read.
+    const commentsQuery = { queryKey: queryKeys.issues.comments(context.routeIssueRef), exact: true };
+    const staleReadInFlight = queryClient.isFetching(commentsQuery) > 0;
+    if (staleReadInFlight) await queryClient.cancelQueries(commentsQuery);
     queryClient.setQueryData<
       InfiniteData<IssueComment[], string | null> | undefined
     >(queryKeys.issues.comments(context.routeIssueRef), (current) => {
@@ -1249,6 +1254,7 @@ async function hydrateVisibleIssueComment(
         pages: upsertIssueCommentInPages(current.pages, comment),
       };
     });
+    if (staleReadInFlight) void queryClient.invalidateQueries(commentsQuery);
     return true;
   } catch {
     queryClient.invalidateQueries({

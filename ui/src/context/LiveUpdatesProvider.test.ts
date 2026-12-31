@@ -11,7 +11,7 @@ vi.mock("../api/issues", () => ({
 }));
 
 import { describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
@@ -1690,6 +1690,41 @@ describe("LiveUpdatesProvider visible issue comment hydration", () => {
     client.clear();
   });
 
+  it("keeps a new task comment when an older comments read finishes after it", async () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("PAP-759"), { id: "issue-1", identifier: "PAP-759", assigneeAgentId: "agent-1" });
+    const key = queryKeys.issues.comments("PAP-759");
+    const first = { id: "comment-1", issueId: "issue-1", body: "First", createdAt: "2026-04-13T14:00:00.000Z" };
+    const reply = { id: "comment-2", issueId: "issue-1", body: "Reply", createdAt: "2026-04-13T15:00:00.000Z" };
+    client.setQueryData(key, { pages: [[first]], pageParams: [null] });
+    const reads: ((page: unknown[]) => void)[] = [];
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: key, queryFn: () => new Promise<unknown[]>((resolve) => { reads.push(resolve); }),
+      initialPageParam: null, getNextPageParam: () => undefined, staleTime: Infinity,
+    });
+    const seen: string[][] = [];
+    const unsubscribe = observer.subscribe((result) => {
+      seen.push(((result.data?.pages ?? []) as { id: string }[][]).flat().map((comment) => comment.id));
+    });
+    // The run ended: this read starts before the server saves the reply.
+    void client.invalidateQueries({ queryKey: key });
+    await vi.waitFor(() => expect(reads).toHaveLength(1));
+    getCommentMock.mockResolvedValueOnce(reply);
+    await __liveUpdatesTestUtils.hydrateVisibleIssueComment(client, "/PAP/issues/PAP-759", {
+      entityType: "issue", entityId: "issue-1", action: "issue.comment_added", details: { commentId: reply.id },
+    }, { isForegrounded: true });
+    reads[0]!([first]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // A replacement read, if any, already contains the saved reply.
+    reads[1]?.([reply, first]);
+    await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+    const shown = seen.findIndex((ids) => ids.includes(reply.id));
+    expect(shown).toBeGreaterThanOrEqual(0);
+    expect(seen.slice(shown).every((ids) => ids.includes(reply.id))).toBe(true);
+    unsubscribe();
+    client.clear();
+  });
+
   it("hydrates the visible issue comments cache with only the new comment", async () => {
     getCommentMock.mockResolvedValueOnce({
       id: "comment-2",
@@ -1734,6 +1769,7 @@ describe("LiveUpdatesProvider visible issue comment hydration", () => {
         const current = queryClient.getQueryData(key);
         setCalls.push({ key, value: updater(current) });
       },
+      isFetching: () => 0,
       invalidateQueries: vi.fn(),
     };
 

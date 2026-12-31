@@ -7815,6 +7815,73 @@ describe("TaskChatThread live transcript", () => {
     // spinner while it waits for the reply comment.
     expect(container.textContent).toContain("Worked");
   });
+
+  it.each(DIRECT_ADAPTER_TYPES)("keeps a finished %s answer on screen until its comment is saved", (adapterType) => {
+    vi.useFakeTimers();
+    try {
+      const answer = "The report is ready.";
+      const run = {
+        id: "run-1", status: "running", invocationSource: "issue" as const, triggerDetail: null,
+        startedAt: "2026-08-07T00:00:00.000Z", createdAt: "2026-08-07T00:00:00.000Z", finishedAt: null,
+        agentId: "agent-1", agentName: "Coder", adapterType,
+      };
+      const linked = { ...run, runId: run.id, status: "succeeded", finishedAt: "2026-08-07T00:01:00.000Z" };
+      const base = { comments: [] as never[], onAdd: async () => {}, issueStatus: "in_progress" };
+      const saved = {
+        id: "answer", companyId: "company-1", issueId: "issue-1", authorType: "agent" as const, authorAgentId: "agent-1",
+        authorUserId: null, createdByRunId: run.id, runId: run.id, body: answer, presentation: null, metadata: null,
+        createdAt: new Date("2026-08-07T00:01:02Z"), updatedAt: new Date("2026-08-07T00:01:02Z"),
+      };
+      transcriptState.transcriptByRun.set(run.id, [
+        { kind: "tool_call", ts: run.startedAt, name: "bash", toolUseId: "tool-1", input: { command: "ls" } },
+        { kind: "tool_result", ts: run.startedAt, toolUseId: "tool-1", content: "ok", isError: false },
+        { kind: "assistant", ts: run.startedAt, text: answer },
+      ]);
+      const copies = () => container.textContent!.split(answer).length - 1;
+
+      renderThread({ ...base, activeRun: run });
+      expect(copies()).toBe(1);
+      // The server marks the run finished before it saves the reply comment.
+      renderThread({ ...base, linkedRuns: [linked] });
+      expect(copies()).toBe(1);
+      expect(container.querySelectorAll('[data-testid="task-chat-turn-summary"]')).toHaveLength(0);
+      renderThread({ ...base, linkedRuns: [linked], comments: [saved] });
+      expect(copies()).toBe(1);
+      expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("folds a finished direct run once the server decides that it never saves a comment", () => {
+    vi.useFakeTimers();
+    try {
+      const run = {
+        id: "run-1", status: "running", invocationSource: "issue" as const, triggerDetail: null,
+        startedAt: "2026-08-07T00:00:00.000Z", createdAt: "2026-08-07T00:00:00.000Z", finishedAt: null,
+        agentId: "agent-1", agentName: "Coder", adapterType: "custom_plugin",
+      };
+      const linked = { ...run, runId: run.id, status: "succeeded", finishedAt: "2026-08-07T00:01:00.000Z" };
+      const base = { comments: [] as never[], onAdd: async () => {}, issueStatus: "in_progress" };
+      transcriptState.transcriptByRun.set(run.id, [
+        { kind: "tool_call", ts: run.startedAt, name: "bash", toolUseId: "tool-1", input: { command: "ls" } },
+        { kind: "tool_result", ts: run.startedAt, toolUseId: "tool-1", content: "ok", isError: false },
+        { kind: "assistant", ts: run.startedAt, text: "Private notes" },
+      ]);
+      renderThread({ ...base, activeRun: run });
+      renderThread({ ...base, linkedRuns: [linked] });
+      expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).not.toBeNull();
+      act(() => { vi.advanceTimersByTime(20_000); });
+      expect(container.textContent).toContain("Private notes");
+      renderThread({ ...base, linkedRuns: [{ ...linked, resultJson: {
+        presentationDecision: { schema: "paperclip.run_presentation_decision.v1", chosenSource: "none", commentAction: "none", commentId: null, reasonCodes: [] },
+      } }] });
+      expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
+      expect(container.querySelectorAll('[data-testid="task-chat-turn-summary"]')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("TaskChatThread composer execution controls", () => {
