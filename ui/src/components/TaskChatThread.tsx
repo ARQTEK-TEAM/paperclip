@@ -1551,6 +1551,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     waitSummary: heldRunnerWaitSummary,
   });
 
+  // A direct adapter's run finishes before the server saves its reply comment.
+  // Its settled turn leaves the reply to that comment, so keep the live answer
+  // until the comment lands or the server decides that there is none.
+  const unsavedDirectAnswerRunId = settlingRun && !tailOwnerIsNative &&
+    linkedRunMetaById.get(settlingRun.id)?.status === "succeeded" &&
+    presentationDecisionCommentId(linkedRunMetaById.get(settlingRun.id)?.resultJson) !== null &&
+    !comments.some((comment) => comment.runId === settlingRun.id && !comment.deletedAt) &&
+    (transcriptByRun.get(settlingRun.id) ?? []).some((entry) => entry.kind === "assistant" && entry.text.trim())
+    ? settlingRun.id : null;
+
   // Runs observed non-terminal while mounted: their turns ANIMATE the fold when
   // they settle. Runs already terminal at mount collapse instantly.
   useEffect(() => {
@@ -2084,6 +2094,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     let previousExecutionWaitKey: string | null = null;
     for (const listedRun of runs) {
       if (liveRun && listedRun.id === liveRun.id) continue;
+      if (listedRun.id === unsavedDirectAnswerRunId) continue;
       const entries = assembledTranscriptByRun.get(listedRun.id) ?? [];
       const source = isTerminalRunStatus(listedRun.status) || listedRun.id === settlingRun?.id
         ? listedRun : { ...listedRun, status: endedRunStatus(entries) ?? listedRun.status };
@@ -2872,6 +2883,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     runs,
     liveRun,
     settlingRun,
+    unsavedDirectAnswerRunId,
     assembledTranscriptByRun,
     terminalHydratedRunIds,
     linkedRunMetaById,
